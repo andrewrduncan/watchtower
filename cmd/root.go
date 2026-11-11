@@ -23,6 +23,7 @@ import (
 	"github.com/nicholas-fedor/watchtower/internal/container"
 	containerClient "github.com/nicholas-fedor/watchtower/internal/container/client"
 	"github.com/nicholas-fedor/watchtower/internal/container/filters"
+	"github.com/nicholas-fedor/watchtower/internal/container/watch"
 	"github.com/nicholas-fedor/watchtower/internal/git"
 	"github.com/nicholas-fedor/watchtower/internal/meta"
 	"github.com/nicholas-fedor/watchtower/internal/observability/events"
@@ -882,6 +883,7 @@ func (p *process) runMain(processCtx context.Context, runCfg settings.RunConfig)
 		ReplacedOlderInstance: totalRemovedInstances > 0,
 		BaseParams:            sharedBase,
 		ContainerSchedules:    schedule.ListFrom(p.cfg.Schedule.ContainerSchedules, p.client),
+		ContainerChanges:      watch.FromClient(p.cfg.Schedule.WatchEvents, p.client, p.log),
 	})
 
 	// Stop the HTTP API and give it its shutdown grace period to finish the
