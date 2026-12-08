@@ -192,7 +192,7 @@ level=debug msg="No container follows this schedule any more" schedule="@every 1
 |---|---|
 | `latest` | the newest build |
 | `v1.24.0-schedules.0abe15f` | upstream release v1.24.0 with the features at commit `0abe15f` |
-| `v1.24.0-main.0eca64f-schedules.0abe15f` | upstream's `main` at `0eca64f` (newer than v1.24.0) with the features, when they need upstream changes not yet released |
+| `v1.24.0-main.0eca64f-schedules.0abe15f` | upstream's `main` at `0eca64f` (after its v1.24.0 release) with the features at `0abe15f` |
 
 Pin a specific tag if you want to choose when Watchtower itself changes.
 
@@ -204,13 +204,19 @@ Pin a specific tag if you want to choose when Watchtower itself changes.
 - `fork-features` is both, plus the small change that lets events refresh the
   schedules. It is what the image is built from.
 - `fork` (the default branch) holds this README and the build.
-- `main` mirrors upstream's `main`, kept identical daily by
-  [`sync-main.yml`](.github/workflows/sync-main.yml).
+- `main` is upstream's `main` as of the last time we took its changes. It is
+  not synced automatically.
 
-[`fork-build.yml`](.github/workflows/fork-build.yml) runs every day, and by
-hand. It takes upstream's latest release (or its `main`, when the features need
-newer changes), rebases `fork-features` onto it, and runs upstream's own checks
-on the result before publishing the image:
+Updates are by hand, when we choose to take upstream's changes:
+
+1. Rebase the feature branches onto upstream's `main` and resolve any
+   conflicts.
+2. Run the tests and the linter locally, then push.
+3. Start [`fork-build.yml`](.github/workflows/fork-build.yml) (Actions > Fork
+   build > Run workflow).
+
+The build takes `fork-features` exactly as pushed and runs upstream's own
+checks on it before publishing the image:
 
 - its full test suite;
 - golangci-lint with its configuration;
@@ -219,11 +225,12 @@ on the result before publishing the image:
   findings of its own, so only findings on lines this fork adds stop the
   build; the rest are listed in the run's summary.
 
-A build that already exists is skipped. Everything happens on GitHub.
+A build that already exists is skipped. If a check fails, nothing is
+published and the last good image stays as `latest`.
 
-When the features no longer apply cleanly to upstream, or a test fails, the
-build opens an issue labeled `sync-conflict`. The last good image stays
-published until it's fixed, and the next good build closes the issue.
+Upstream's own workflows (changelog, docs, Scorecard, security checks) are
+disabled on this fork: they are upstream's to run, and running them here only
+adds Actions usage.
 
 ## License and changes
 

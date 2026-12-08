@@ -1,30 +1,23 @@
-# Builds this fork's image: nicholas-fedor/watchtower's latest release with the
-# fork-features branch on top, tested, pushed to ghcr.io. When the
-# features need upstream changes newer than the release, it is built on
-# upstream's main instead (the image tag says which).
+# Builds this fork's image from the fork-features branch exactly as pushed:
+# tested, checked and pushed to ghcr.io. It runs only when started by hand
+# (Actions > Fork build > Run workflow, or: gh workflow run fork-build.yml).
 #
-# Nothing is pushed to the repository: the feature is rebased onto the release
-# inside the runner. When it no longer applies cleanly, or the tests fail, an
-# issue labeled "sync-conflict" is opened (or updated) and assigned to the
-# owner; a later successful build closes it.
+# Upstream's changes come in only when we choose: rebase fork-features onto
+# upstream's main locally, test, push, then start this build. Nothing here
+# follows upstream on its own.
 name: Fork build
 
 on:
-  schedule:
-    - cron: "17 9 * * *" # daily: picks up a new upstream release
-  push:
-    branches: [fork] # (a push to the feature branch runs upstream's own checks; this runs daily or by hand)
   workflow_dispatch:
     inputs:
       force:
-        description: Build even if this release and feature were built before
+        description: Build even if this commit was built before
         type: boolean
         default: false
 
 permissions:
   contents: read
   packages: write
-  issues: write
 
 concurrency:
   group: fork-build
@@ -34,7 +27,6 @@ env:
   UPSTREAM: https://github.com/nicholas-fedor/watchtower.git
   FEATURE: fork-features
   IMAGE: ghcr.io/${{ github.repository_owner }}/watchtower
-  ALERT_LABEL: sync-conflict
 
 jobs:
   build:
@@ -47,36 +39,26 @@ jobs:
           ref: ${{ env.FEATURE }}
           fetch-depth: 0
 
-      - name: Choose the base (upstream's latest release, else its main)
+      - name: Name the build after the upstream code it sits on
         id: base
         run: |
-          git config user.name "fork-build"
-          git config user.email "fork-build@users.noreply.github.com"
           git remote add upstream "$UPSTREAM"
           git fetch --quiet --tags upstream main
-          tag=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1)
           feature=$(git rev-parse --short=7 HEAD)
           fork_point=$(git merge-base HEAD upstream/main)
-          # Does the feature apply to the release? (tried on a scratch branch)
-          git checkout --quiet -b probe HEAD
-          if git rebase --quiet --onto "$tag" "$fork_point" > /dev/null 2>&1; then
-            base="$tag"
-            key="${tag}-schedules.${feature}"
+          tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' "$fork_point")
+          if [ "$(git rev-parse "$tag^{commit}")" = "$fork_point" ]; then
+            base="$tag"; key="${tag}-schedules.${feature}"
           else
-            git rebase --abort > /dev/null 2>&1 || true
-            main=$(git rev-parse --short=7 upstream/main)
-            base="upstream/main"
-            key="${tag}-main.${main}-schedules.${feature}"
-            echo "The feature needs upstream changes newer than $tag: building on main ($main)." >> "$GITHUB_STEP_SUMMARY"
+            base="upstream/main"; key="${tag}-main.$(git rev-parse --short=7 "$fork_point")-schedules.${feature}"
           fi
-          git checkout --quiet "$FEATURE"
-          git branch --quiet -D probe
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "base=$base" >> "$GITHUB_OUTPUT"
-          echo "fork_point=$fork_point" >> "$GITHUB_OUTPUT"
-          echo "feature=$feature" >> "$GITHUB_OUTPUT"
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-          echo "Base $base, feature $feature: image tag $key" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "base=$base"
+            echo "fork_point=$fork_point"
+            echo "feature=$feature"
+            echo "key=$key"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream $(git rev-parse --short=7 "$fork_point") ($base), feature $feature: image tag $key" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Skip if already built
         id: built
@@ -86,19 +68,6 @@ jobs:
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo "Already built: nothing to do." >> "$GITHUB_STEP_SUMMARY"
           fi
-
-      - name: Rebase the feature onto the base
-        id: rebase
-        if: steps.built.outputs.skip != 'true'
-        run: |
-          if ! git rebase --onto "${{ steps.base.outputs.base }}" "${{ steps.base.outputs.fork_point }}" > rebase.log 2>&1; then
-            git diff --name-only --diff-filter=U > conflicts.txt || true
-            git rebase --abort || true
-            echo "stage=rebase" >> "$GITHUB_OUTPUT"
-            cat rebase.log
-            exit 1
-          fi
-          git log --oneline "${{ steps.base.outputs.base }}..HEAD"
 
       - name: Set up Go
         if: steps.built.outputs.skip != 'true'
@@ -111,10 +80,8 @@ jobs:
         if: steps.built.outputs.skip != 'true'
         run: |
           set -o pipefail
-          echo "stage=test" >> "$GITHUB_OUTPUT"
           go test -timeout 20m ./... 2>&1 | tee test.log
           go test -race -timeout 10m ./internal/update/schedule/... 2>&1 | tee -a test.log
-          echo "stage=" >> "$GITHUB_OUTPUT"
 
       # Upstream's own quality and security checks, on the code being shipped:
       # its linter and config, govulncheck, and gosec. Upstream runs gosec in
@@ -140,7 +107,7 @@ jobs:
         run: |
           go run github.com/securego/gosec/v2/cmd/gosec@latest -quiet -exclude-generated -no-fail -fmt=json -out gosec.json ./... || true
           # The lines this fork adds: only findings on them stop the build.
-          git diff --unified=0 "${{ steps.base.outputs.base }}..HEAD" -- '*.go' > added.diff
+          git diff --unified=0 "${{ steps.base.outputs.fork_point }}..HEAD" -- '*.go' > added.diff
           python3 - <<'PY'
           import json, os, re
           root = os.getcwd() + "/"
@@ -210,84 +177,3 @@ jobs:
             org.opencontainers.image.revision=${{ steps.base.outputs.feature }}
             org.opencontainers.image.version=${{ steps.base.outputs.key }}
             org.opencontainers.image.description=Watchtower (${{ steps.base.outputs.base }}) with per-container schedules and container events
-
-      - name: Close the alert
-        if: success()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for n in $(gh issue list --repo "$GITHUB_REPOSITORY" --label "$ALERT_LABEL" --state open --json number --jq '.[].number'); do
-            gh issue close "$n" --repo "$GITHUB_REPOSITORY" \
-              --comment "Fixed: built ${{ steps.base.outputs.key }} in $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          done
-
-      - name: Raise the alert
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.base.outputs.base }}
-          STAGE: >-
-            ${{ steps.rebase.outputs.stage || steps.test.outputs.stage
-            || (steps.lint.outcome == 'failure' && 'lint')
-            || (steps.vuln.outcome == 'failure' && 'vulnerability check')
-            || (steps.gosec.outcome == 'failure' && 'security scan') || 'build' }}
-        run: |
-          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          {
-            echo "The fork build failed at the **$STAGE** stage, building \`$FEATURE\` on upstream **$TAG**."
-            echo
-            if [ "$STAGE" = rebase ] && [ -s conflicts.txt ]; then
-              echo "Files in conflict:"
-              echo
-              sed 's/^/- `/; s/$/`/' conflicts.txt
-              echo
-            fi
-            if [ "$STAGE" = "vulnerability check" ] && [ -s vuln.log ]; then
-              echo "Vulnerabilities the code calls:"
-              echo
-              echo '```'
-              grep -E '^(Vulnerability|  [A-Z])' vuln.log | head -40
-              echo '```'
-              echo
-            fi
-            if [ "$STAGE" = "security scan" ] && [ -s gosec-ours.txt ]; then
-              echo "gosec findings in this fork's files:"
-              echo
-              echo '```'
-              cat gosec-ours.txt
-              echo '```'
-              echo
-            fi
-            if [ "$STAGE" = lint ]; then
-              echo "The linter's findings are in the run's annotations."
-              echo
-            fi
-            if [ "$STAGE" = test ] && [ -s test.log ]; then
-              echo "Failures:"
-              echo
-              echo '```'
-              grep -E -- '^(--- FAIL|FAIL|panic:)' test.log | head -40
-              echo '```'
-              echo
-            fi
-            echo "Run: $run_url"
-            echo
-            echo "To reproduce:"
-            echo
-            echo '```sh'
-            echo "git fetch upstream --tags && git checkout $FEATURE"
-            echo "git rebase --onto $TAG \$(git merge-base HEAD upstream/main)"
-            echo "go test ./..."
-            echo '```'
-            echo
-            echo "Until it's fixed, the last good image stays on ghcr.io. This issue closes itself after the next successful build."
-          } > alert.md
-          gh label create "$ALERT_LABEL" --repo "$GITHUB_REPOSITORY" --color B60205 \
-            --description "The fork build can't apply or test the feature on upstream" --force
-          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$ALERT_LABEL" --state open --json number --jq '.[0].number')
-          if [ -n "$open" ]; then
-            gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body-file alert.md
-          else
-            gh issue create --repo "$GITHUB_REPOSITORY" --label "$ALERT_LABEL" --assignee "$GITHUB_REPOSITORY_OWNER" \
-              --title "Fork build failed ($STAGE): $FEATURE on $TAG" --body-file alert.md
-          fi
